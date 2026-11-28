@@ -1,147 +1,314 @@
 #include <iostream>
 #include <string>
-
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+#include <csignal>
+#include <cerrno>
 #include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#include <cerrno>
-#include <csignal>
 
 #include "http/HttpParser.hpp"
 #include "storage/Storage.hpp"
 #include "server/Router.hpp"
 
+#include "concurrency/ThreadPool.hpp"
+#include "concurrency/Task.hpp"
+#include "concurrency/ScheduleOn.hpp"
+#include "concurrency/EventLoop.hpp"
+#include "concurrency/AsyncSocket.hpp"
+#include "concurrency/ResponseTask.hpp"
 
-volatile sig_atomic_t stopServer = 0;
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-void stopHandler(int) { stopServer = 1; }
+std::atomic<bool> stopServer{false};
 
-bool waitForData(int fd) {
-  pollfd pfd{fd, POLLIN, 0};
-  while (!stopServer) {
-    int result = poll(&pfd, 1, 500);
-    if (result > 0)
-      return (pfd.revents & POLLIN) != 0;
-    if (result < 0 && errno != EINTR)
-      return false;
-  }
-  return false;
+std::mutex clientsMutex;
+std::unordered_set<int> clients;
+
+void stopHandler(int) {
+    stopServer.store(true);
 }
 
-bool sendAll(int fd, const std::string &data) {
-  std::size_t sent = 0;
-  while (sent < data.size()) {
-    ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-    if (n <= 0)
-      return false;
-    sent += static_cast<std::size_t>(n);
-  }
-  return true;
+void closeClient(int client) {
+    std::lock_guard lock(clientsMutex);
+    clients.erase(client);
+    close(client);
 }
-void handleClient(int client, Router& router) {
-    std::string buffer;
-    char chunk[4096];
 
-    while (!stopServer) {
-        auto parsed = HttpParser::parse(buffer);
+using Response = std::string;
 
-        if (parsed.status == ParseStatus::incomplete) {
-            if (!waitForData(client)) {
-                return;
+ResponseTask<Response> processRequest(
+    Router& router,
+    const HttpRequest& request
+) {
+    co_return router.handle(request);
+}
+
+Task handleClient(
+    int client,
+    Router& router,
+    ThreadPool& pool,
+    EventLoop& loop
+) {
+    try {
+        std::string buffer;
+        char chunk[4096];
+
+        while (!stopServer.load()) {
+            auto parsed = HttpParser::parse(buffer);
+
+            if (parsed.status == ParseStatus::incomplete) {
+                ssize_t n = recv(
+                    client, chunk, sizeof(chunk), 0
+                );
+
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+
+                    if (errno == EAGAIN ||
+                        errno == EWOULDBLOCK) {
+                        co_await async_read(loop, client);
+                        continue;
+                    }
+
+                    break;
+                }
+
+                if (n == 0)
+                    break;
+
+                buffer.append(
+                    chunk, static_cast<std::size_t>(n)
+                );
+
+                continue;
             }
 
-            ssize_t n = recv(client, chunk, sizeof(chunk), 0);
+            std::string response;
+            bool keepAlive = false;
 
-            if (n <= 0) {
-                return;
+            if (parsed.status == ParseStatus::bad_request) {
+                response =
+                    "HTTP/1.1 400 Bad Request\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+            } else {
+                HttpRequest request = parsed.request;
+
+                buffer.erase(0, parsed.consumed);
+                keepAlive = request.keepAlive;
+
+                co_await schedule_on(pool);
+
+                response = co_await processRequest(router, request);
             }
 
-            buffer.append(chunk, static_cast<std::size_t>(n));
-            continue;
+            std::size_t sent = 0;
+
+            while (sent < response.size() &&
+                   !stopServer.load()) {
+
+                ssize_t n = send(
+                    client,
+                    response.data() + sent,
+                    response.size() - sent,
+                    MSG_NOSIGNAL
+                );
+
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+
+                    if (errno == EAGAIN ||
+                        errno == EWOULDBLOCK) {
+                        co_await async_write(loop, client);
+                        continue;
+                    }
+
+                    break;
+                }
+
+                if (n == 0)
+                    break;
+
+                sent += static_cast<std::size_t>(n);
+            }
+
+            if (sent != response.size() || !keepAlive)
+                break;
         }
+    } catch (...) {
+        // Соединение закрывается при ошибке.
+    }
 
-        if (parsed.status == ParseStatus::bad_request) {
-            sendAll(
-                client,
-                "HTTP/1.1 400 Bad Request\r\n"
-                "Content-Length: 0\r\n"
-                "Connection: close\r\n\r\n"
+    closeClient(client);
+}
+
+Task acceptClients(
+    int server,
+    Router& router,
+    ThreadPool& pool,
+    EventLoop& loop,
+    bool& finished
+) {
+    try {
+        while (!stopServer.load()) {
+            int client = accept4(
+                server,
+                nullptr,
+                nullptr,
+                SOCK_NONBLOCK | SOCK_CLOEXEC
             );
-            return;
+
+            if (client < 0) {
+                if (errno == EINTR)
+                    continue;
+
+                if (errno == EAGAIN ||
+                    errno == EWOULDBLOCK) {
+                    co_await async_accept(loop, server);
+                    continue;
+                }
+
+                break;
+            }
+
+            {
+                std::lock_guard lock(clientsMutex);
+                clients.insert(client);
+            }
+
+            handleClient(client, router, pool, loop);
         }
-
-        HttpRequest request = parsed.request;
-        buffer.erase(0, parsed.consumed);
-
-        std::string response = router.handle(request);
-
-        if (!sendAll(client, response) || !request.keepAlive) {
-            return;
-        }
+    } catch (...) {
+        stopServer.store(true);
     }
+
+    finished = true;
+    stopServer.store(true);
 }
 
+int main(int argc, char* argv[]) {
+    int port = 8080;
+    int threads = 8;
 
-int main(int argc, char *argv[]) {
-  int port = 8080;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
 
-  for (int i = 1; i < argc; ++i) {
-    std::string arg = argv[i];
-    if ((arg == "--port" || arg == "--threads") && i + 1 < argc) {
-      int value = std::stoi(argv[++i]);
-      if (arg == "--port")
-        port = value; 
-    } else {
-      std::cerr << "Usage: server [--port PORT] [--threads N]\n";
-      return 1;
+        if ((arg == "--port" || arg == "--threads")
+            && i + 1 < argc) {
+
+            int value = std::stoi(argv[++i]);
+
+            if (arg == "--port")
+                port = value;
+            else
+                threads = value;
+        } else {
+            std::cerr
+                << "Usage: server [--port PORT]"
+                << " [--threads N]\n";
+
+            return 1;
+        }
     }
-  }
 
-  std::signal(SIGINT, stopHandler);
-  std::signal(SIGTERM, stopHandler);
+    if (port <= 0 || port > 65535 || threads <= 0)
+        return 1;
 
-  int server = socket(AF_INET, SOCK_STREAM, 0);
-  if (server < 0) {
-    std::cerr << "socket error\n";
-    return 1;
-  }
+    std::signal(SIGINT, stopHandler);
+    std::signal(SIGTERM, stopHandler);
 
-  int reuse = 1;
-  setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    int server = socket(
+        AF_INET,
+        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+        0
+    );
 
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  address.sin_port = htons(static_cast<unsigned short>(port));
+    if (server < 0)
+        return 1;
 
-  if (bind(server, reinterpret_cast<sockaddr *>(&address), sizeof(address)) <
-          0 ||
-      listen(server, 10) < 0) {
-    std::cerr << "bind/listen error\n";
+    int reuse = 1;
+
+    setsockopt(
+        server,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        &reuse,
+        sizeof(reuse)
+    );
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(port);
+
+    if (bind(
+            server,
+            reinterpret_cast<sockaddr*>(&address),
+            sizeof(address)
+        ) < 0 ||
+        listen(server, SOMAXCONN) < 0) {
+
+        std::cerr << "bind/listen error\n";
+        close(server);
+        return 1;
+    }
+
+    Storage storage;
+    Router router(storage);
+    EventLoop loop;
+    ThreadPool pool(threads);
+
+    std::cout << "Server listening on port "
+              << port << '\n';
+
+    std::cout << "Worker threads: "
+              << threads << '\n';
+
+    std::cout << "Concurrency: epoll + coroutines"
+              << " + thread pool\n";
+
+    bool acceptFinished = false;
+
+    acceptClients(
+        server, router, pool, loop, acceptFinished
+    );
+
+    while (!stopServer.load()) {
+        loop.runOnce(100);
+    }
+
+    shutdown(server, SHUT_RDWR);
+
+    {
+        std::lock_guard lock(clientsMutex);
+
+        for (int client : clients) {
+            shutdown(client, SHUT_RDWR);
+        }
+    }
+
+    while (true) {
+        bool empty;
+
+        {
+            std::lock_guard lock(clientsMutex);
+            empty = clients.empty();
+        }
+
+        if (empty && acceptFinished)
+            break;
+
+        loop.runOnce(100);
+    }
+
     close(server);
-    return 1;
-  }
 
-  std::cout << "Server listening on port " << port << '\n';
+    std::cout << "Server stopped\n";
 
-  Storage storage;
-  Router router(storage);
-
-  while (!stopServer) {
-    if (!waitForData(server))
-      continue;
-
-    int client = accept(server, nullptr, nullptr);
-    if (client >= 0) {
-      handleClient(client, router);
-      close(client);
-    }
-  }
-
-  close(server);
-  std::cout << "Server stopped\n";
-  return 0;
+    return 0;
 }
