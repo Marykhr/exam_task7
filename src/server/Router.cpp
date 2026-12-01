@@ -1,12 +1,21 @@
-
 #include "Router.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <charconv>
+#include <limits>
 #include <string_view>
 
 using json = nlohmann::json;
+
+namespace {
+bool isInt64(const json& value) {
+    if (!value.is_number_integer()) return false;
+    return !value.is_number_unsigned() ||
+        value.get<std::uint64_t>() <=
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+}
+}
 
 Router::Router(Storage& storage)
     : storage_(storage) {}
@@ -24,6 +33,14 @@ std::string Router::handle(const HttpRequest& request) {
     auto sendResponse = [&](int code,
                             const std::string& message,
                             const json& body) {
+        if (code == 204) {
+            std::string result = "HTTP/1.1 204 No Content\r\n";
+            result += request.keepAlive
+                ? "Connection: keep-alive\r\n\r\n"
+                : "Connection: close\r\n\r\n";
+            return result;
+        }
+
         std::string bodyText = body.dump();
 
         std::string result =
@@ -53,7 +70,7 @@ std::string Router::handle(const HttpRequest& request) {
                 !body.contains("name") ||
                 !body.contains("value") ||
                 !body["name"].is_string() ||
-                !body["value"].is_number_integer()) {
+                !isInt64(body["value"])) {
                 return sendResponse(
                     400, "Bad Request",
                     json{{"error", "Invalid item data"}}
@@ -196,7 +213,7 @@ std::string Router::handle(const HttpRequest& request) {
                 !body.contains("name") ||
                 !body.contains("value") ||
                 !body["name"].is_string() ||
-                !body["value"].is_number_integer()) {
+                !isInt64(body["value"])) {
                 return sendResponse(
                     400, "Bad Request",
                     json{{"error", "Invalid item data"}}
@@ -205,18 +222,25 @@ std::string Router::handle(const HttpRequest& request) {
 
             std::optional<std::uint64_t> expectedVersion;
 
-            if (body.contains("expectedVersion")) {
-                if (!body["expectedVersion"].is_number_unsigned() &&
-                    (!body["expectedVersion"].is_number_integer() ||
-                     body["expectedVersion"].get<std::int64_t>() < 0)) {
-                    return sendResponse(
-                        400, "Bad Request",
-                        json{{"error", "Invalid expectedVersion"}}
+            if (body.contains("version") && body.contains("expectedVersion") &&
+                body["version"] != body["expectedVersion"]) {
+                return sendResponse(400, "Bad Request",
+                    json{{"error", "Conflicting version fields"}});
+            }
+            if (!body.contains("version") && body.contains("expectedVersion")) {
+                body["version"] = body["expectedVersion"];
+            }
+            if (body.contains("version")) {
+                if (!body["version"].is_number_unsigned() &&
+                (!body["version"].is_number_integer() ||
+                body["version"].get<std::int64_t>() < 0)) {
+                return sendResponse(
+                    400, "Bad Request",
+                    json{{"error", "Invalid version"}}
                     );
                 }
-
                 expectedVersion =
-                    body["expectedVersion"].get<std::uint64_t>();
+                body["version"].get<std::uint64_t>();
             }
 
             auto result = storage_.replace(
@@ -305,7 +329,7 @@ std::string Router::handle(const HttpRequest& request) {
             }
 
             if (body.contains("value")) {
-                if (!body["value"].is_number_integer()) {
+                if (!isInt64(body["value"])) {
                     return sendResponse(
                         400, "Bad Request",
                         json{{"error", "Invalid value"}}
@@ -314,18 +338,25 @@ std::string Router::handle(const HttpRequest& request) {
                 value = body["value"].get<std::int64_t>();
             }
 
-            if (body.contains("expectedVersion")) {
-                if (!body["expectedVersion"].is_number_unsigned() &&
-                    (!body["expectedVersion"].is_number_integer() ||
-                     body["expectedVersion"].get<std::int64_t>() < 0)) {
-                    return sendResponse(
-                        400, "Bad Request",
-                        json{{"error", "Invalid expectedVersion"}}
+            if (body.contains("version") && body.contains("expectedVersion") &&
+                body["version"] != body["expectedVersion"]) {
+                return sendResponse(400, "Bad Request",
+                    json{{"error", "Conflicting version fields"}});
+            }
+            if (!body.contains("version") && body.contains("expectedVersion")) {
+                body["version"] = body["expectedVersion"];
+            }
+            if (body.contains("version")) {
+                if (!body["version"].is_number_unsigned() &&
+                (!body["version"].is_number_integer() ||
+                body["version"].get<std::int64_t>() < 0)) {
+                return sendResponse(
+                    400, "Bad Request",
+                    json{{"error", "Invalid version"}}
                     );
                 }
-
                 expectedVersion =
-                    body["expectedVersion"].get<std::uint64_t>();
+                body["version"].get<std::uint64_t>();
             }
 
             if (!name && !value) {
@@ -400,12 +431,12 @@ std::string Router::handle(const HttpRequest& request) {
         }
 
         return sendResponse(
-            200, "OK",
-            json{{"message", "Item deleted"}}
+            204, "No Content", nullptr
         );
     }
 
     if (request.method == "POST" &&
+        path.rfind("/items/", 0) == 0 &&
         path.size() >= 18 &&
         path.compare(path.size() - 10, 10, "/increment") == 0) {
 
@@ -435,7 +466,7 @@ std::string Router::handle(const HttpRequest& request) {
 
             if (!body.is_object() ||
                 !body.contains("delta") ||
-                !body["delta"].is_number_integer()) {
+                !isInt64(body["delta"])) {
                 return sendResponse(
                     400, "Bad Request",
                     json{{"error", "Invalid delta"}}
