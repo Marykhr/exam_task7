@@ -1,0 +1,14 @@
+Running 1m test @ http://127.0.0.1:8081/items/1/increment
+  4 threads and 1000 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency    26.86ms    5.32ms  96.15ms   90.93%
+    Req/Sec     9.37k     0.88k   14.11k    80.37%
+  Latency Distribution
+     50%   26.78ms
+     75%   28.21ms
+     90%   30.04ms
+     99%   39.51ms
+  2237633 requests in 1.00m, 332.12MB read
+Requests/sec:  37236.46
+Transfer/sec:      5.53MB
+p99.9: 76.882 ms
