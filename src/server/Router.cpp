@@ -3,561 +3,286 @@
 #include <nlohmann/json.hpp>
 
 #include <charconv>
+#include <cstdint>
+#include <exception>
 #include <limits>
+#include <optional>
 #include <string_view>
 
-using json = nlohmann::json;
-
 namespace {
-bool isInt64(const json& value) {
-    if (!value.is_number_integer()) return false;
-    return !value.is_number_unsigned() ||
-        value.get<std::uint64_t>() <=
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+using Json = nlohmann::json;
+
+Json itemToJson(const Item& item) {
+    return {{"id", item.id}, {"name", item.name},
+            {"value", item.value}, {"version", item.version}};
 }
-}
 
-Router::Router(Storage& storage)
-    : storage_(storage) {}
-
-std::string Router::handle(const HttpRequest& request) {
-    std::string path = request.path;
-    json response;
-
-    std::size_t query = path.find('?');
-
-    if (query != std::string::npos) {
-        path.resize(query);
+std::string makeResponse(const HttpRequest& request, int code,
+                         std::string_view reason, const Json& body) {
+    if (code == 204) {
+        return "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n" +
+               std::string(request.keepAlive
+                   ? "Connection: keep-alive\r\n\r\n"
+                   : "Connection: close\r\n\r\n");
     }
 
-    auto sendResponse = [&](int code,
-                            const std::string& message,
-                            const json& body) {
-        if (code == 204) {
-            std::string result = "HTTP/1.1 204 No Content\r\n";
-            result += request.keepAlive
-                ? "Connection: keep-alive\r\n\r\n"
-                : "Connection: close\r\n\r\n";
-            return result;
+    const std::string text = body.dump();
+    std::string response = "HTTP/1.1 " + std::to_string(code) + " " +
+        std::string(reason) + "\r\nContent-Type: application/json\r\n" +
+        "Content-Length: " + std::to_string(text.size()) + "\r\n";
+    response += request.keepAlive
+        ? "Connection: keep-alive\r\n\r\n"
+        : "Connection: close\r\n\r\n";
+    return response + text;
+}
+
+std::string errorResponse(const HttpRequest& request, int code,
+                          std::string_view reason, std::string_view message) {
+    return makeResponse(request, code, reason, Json{{"error", std::string(message)}});
+}
+
+bool parseJsonObject(const std::string& text, Json& result) {
+    try {
+        result = Json::parse(text);
+        return result.is_object();
+    } catch (const Json::exception&) {
+        return false;
+    }
+}
+
+bool readInt64(const Json& value, std::int64_t& result) {
+    if (value.is_number_unsigned()) {
+        const auto number = value.get<std::uint64_t>();
+        if (number > static_cast<std::uint64_t>(
+                         std::numeric_limits<std::int64_t>::max())) {
+            return false;
         }
+        result = static_cast<std::int64_t>(number);
+        return true;
+    }
+    if (!value.is_number_integer()) return false;
+    result = value.get<std::int64_t>();
+    return true;
+}
 
-        std::string bodyText = body.dump();
+bool readUint64(const Json& value, std::uint64_t& result) {
+    if (value.is_number_unsigned()) {
+        result = value.get<std::uint64_t>();
+        return true;
+    }
+    if (!value.is_number_integer()) return false;
+    const auto number = value.get<std::int64_t>();
+    if (number < 0) return false;
+    result = static_cast<std::uint64_t>(number);
+    return true;
+}
 
-        std::string result =
-            "HTTP/1.1 " + std::to_string(code) + " " + message + "\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: " + std::to_string(bodyText.size()) + "\r\n";
+std::optional<std::uint64_t> readExpectedVersion(const Json& body,
+                                                 bool& valid) {
+    valid = true;
+    const Json* version = body.contains("version") ? &body["version"] : nullptr;
+    const Json* alias = body.contains("expectedVersion")
+        ? &body["expectedVersion"] : nullptr;
 
-        result += request.keepAlive
-            ? "Connection: keep-alive\r\n\r\n"
-            : "Connection: close\r\n\r\n";
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+    if (version && !readUint64(*version, first)) valid = false;
+    if (alias && !readUint64(*alias, second)) valid = false;
+    if (!valid || (version && alias && first != second)) {
+        valid = false;
+        return std::nullopt;
+    }
+    if (version) return first;
+    if (alias) return second;
+    return std::nullopt;
+}
 
-        result += bodyText;
-        return result;
+bool parseUnsigned(std::string_view text, std::uint64_t& result) {
+    if (text.empty()) return false;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+bool parseItemPath(std::string_view path, std::uint64_t& id,
+                   std::string_view suffix = {}) {
+    constexpr std::string_view prefix = "/items/";
+    if (!path.starts_with(prefix) || !path.ends_with(suffix)) return false;
+    const auto idText = path.substr(prefix.size(),
+                                    path.size() - prefix.size() - suffix.size());
+    return parseUnsigned(idText, id);
+}
+
+bool parsePaginationValue(std::string_view query, std::string_view name,
+                          std::size_t& result) {
+    while (!query.empty()) {
+        const auto ampersand = query.find('&');
+        const auto part = query.substr(0, ampersand);
+        const auto equals = part.find('=');
+        if (equals != std::string_view::npos && part.substr(0, equals) == name) {
+            const auto digits = part.substr(equals + 1);
+            if (digits.empty()) return false;
+            const auto parsed = std::from_chars(
+                digits.data(), digits.data() + digits.size(), result);
+            return parsed.ec == std::errc{} &&
+                   parsed.ptr == digits.data() + digits.size();
+        }
+        if (ampersand == std::string_view::npos) break;
+        query.remove_prefix(ampersand + 1);
+    }
+    return true;
+}
+
+}
+
+std::string Router::handle(const HttpRequest& request) {
+    const auto question = request.path.find('?');
+    const std::string_view path(request.path.data(),
+        question == std::string::npos ? request.path.size() : question);
+    const auto send = [&](int code, std::string_view reason, const Json& body) {
+        return makeResponse(request, code, reason, body);
+    };
+    const auto error = [&](int code, std::string_view reason,
+                           std::string_view message) {
+        return errorResponse(request, code, reason, message);
     };
 
     if (request.method == "GET" && path == "/health") {
-        return sendResponse(
-            200, "OK", json{{"status", "ok"}}
-        );
+        return send(200, "OK", Json{{"status", "ok"}});
     }
 
-    if (request.method == "POST" && path == "/items") {
-        try {
-            json body = json::parse(request.body);
-
-            if (!body.is_object() ||
-                !body.contains("name") ||
-                !body.contains("value") ||
-                !body["name"].is_string() ||
-                !isInt64(body["value"])) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid item data"}}
-                );
-            }
-
-            Item item = storage_.create(
-                body["name"].get<std::string>(),
-                body["value"].get<std::int64_t>()
-            );
-
-            return sendResponse(
-                201, "Created",
-                json{
-                    {"id", item.id},
-                    {"name", item.name},
-                    {"value", item.value},
-                    {"version", item.version}
-                }
-            );
-
-        } catch (const json::exception&) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid JSON"}}
-            );
-        }
-    }
-
-    if (request.method == "GET" && path == "/items") {
+    if (path == "/items" && request.method == "GET") {
         std::size_t offset = 0;
         std::size_t limit = 100;
+        if (question != std::string::npos) {
+            const std::string_view query(request.path.data() + question + 1,
+                request.path.size() - question - 1);
+            if (!parsePaginationValue(query, "offset", offset) ||
+                !parsePaginationValue(query, "limit", limit) || limit == 0) {
+                return error(400, "Bad Request", "Invalid pagination parameters");
+            }
+        }
+        Json items = Json::array();
+        for (const auto& item : storage_.getAll(offset, limit)) {
+            items.push_back(itemToJson(item));
+        }
+        return send(200, "OK", items);
+    }
 
-        auto parseParameter = [](const std::string& url,
-                                 const std::string& name,
-                                 std::size_t& value) {
-            std::size_t queryPos = url.find('?');
+    if (path == "/items" && request.method == "POST") {
+        Json body;
+        if (!parseJsonObject(request.body, body)) {
+            return error(400, "Bad Request", "Expected a JSON object");
+        }
+        if (!body.contains("name") || !body["name"].is_string()) {
+            return error(400, "Bad Request", "name must be a string");
+        }
+        std::int64_t value;
+        if (!body.contains("value") || !readInt64(body["value"], value)) {
+            return error(400, "Bad Request", "value must be an integer");
+        }
+        try {
+            return makeResponse(request, 201, "Created",
+                itemToJson(storage_.create(body["name"].get<std::string>(), value)));
+        } catch (const std::exception&) {
+            return error(500, "Internal Server Error", "Unable to create item");
+        }
+    }
 
-            if (queryPos == std::string::npos) {
-                return true;
+    std::uint64_t id = 0;
+    if (parseItemPath(path, id, "/increment")) {
+        if (request.method != "POST") {
+            return error(405, "Method Not Allowed", "Method not allowed");
+        }
+        Json body;
+        std::int64_t delta;
+        if (!parseJsonObject(request.body, body) ||
+            !body.contains("delta") || !readInt64(body["delta"], delta)) {
+            return error(400, "Bad Request", "delta must be an integer");
+        }
+        const auto result = storage_.increment(id, delta);
+        if (result.status == StorageStatus::not_found) {
+            return error(404, "Not Found", "Item not found");
+        }
+        if (result.status == StorageStatus::overflow) {
+            return error(400, "Bad Request", "Value or version overflow");
+        }
+        return send(200, "OK", itemToJson(result.item));
+    }
+
+    if (parseItemPath(path, id)) {
+        if (request.method == "GET") {
+            const auto item = storage_.get(id);
+            return item ? send(200, "OK", itemToJson(*item))
+                        : error(404, "Not Found", "Item not found");
+        }
+        if (request.method == "DELETE") {
+            return storage_.remove(id)
+                ? makeResponse(request, 204, "No Content", Json{})
+                : error(404, "Not Found", "Item not found");
+        }
+        if (request.method == "PUT" || request.method == "PATCH") {
+            Json body;
+            if (!parseJsonObject(request.body, body)) {
+                return error(400, "Bad Request", "Expected a JSON object");
+            }
+            bool validVersion;
+            const auto version = readExpectedVersion(body, validVersion);
+            if (!validVersion) {
+                return error(400, "Bad Request", "Invalid version");
             }
 
-            std::string_view params(
-                url.data() + queryPos + 1,
-                url.size() - queryPos - 1
-            );
-
-            while (!params.empty()) {
-                std::size_t amp = params.find('&');
-
-                std::string_view part = params.substr(0, amp);
-                std::size_t equal = part.find('=');
-
-                if (equal != std::string_view::npos &&
-                    part.substr(0, equal) == name) {
-
-                    auto number = part.substr(equal + 1);
-
-                    if (number.empty()) {
-                        return false;
+            StorageResult result{};
+            if (request.method == "PUT") {
+                if (!body.contains("name") || !body["name"].is_string()) {
+                    return error(400, "Bad Request", "name must be a string");
+                }
+                std::int64_t value;
+                if (!body.contains("value") || !readInt64(body["value"], value)) {
+                    return error(400, "Bad Request", "value must be an integer");
+                }
+                result = storage_.replace(id, body["name"].get<std::string>(),
+                                          value, version);
+            } else {
+                std::optional<std::string> name;
+                std::optional<std::int64_t> value;
+                if (body.contains("name")) {
+                    if (!body["name"].is_string()) {
+                        return error(400, "Bad Request", "name must be a string");
                     }
-
-                    std::size_t parsed = 0;
-
-                    auto result = std::from_chars(
-                        number.data(),
-                        number.data() + number.size(),
-                        parsed
-                    );
-
-                    if (result.ec != std::errc{} ||
-                        result.ptr != number.data() + number.size()) {
-                        return false;
+                    name = body["name"].get<std::string>();
+                }
+                if (body.contains("value")) {
+                    std::int64_t parsedValue;
+                    if (!readInt64(body["value"], parsedValue)) {
+                        return error(400, "Bad Request", "value must be an integer");
                     }
-
-                    value = parsed;
+                    value = parsedValue;
                 }
-
-                if (amp == std::string::npos) {
-                    break;
+                if (!name && !value) {
+                    return error(400, "Bad Request", "PATCH requires name or value");
                 }
-
-                params.remove_prefix(amp + 1);
+                result = storage_.patch(id, name, value, version);
             }
-
-            return true;
-        };
-
-        if (!parseParameter(request.path, "offset", offset) ||
-            !parseParameter(request.path, "limit", limit) ||
-            limit == 0) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid pagination parameters"}}
-            );
-        }
-
-        auto items = storage_.getAll(offset, limit);
-
-        response = json::array();
-
-        for (const Item& item : items) {
-            response.push_back({
-                {"id", item.id},
-                {"name", item.name},
-                {"value", item.value},
-                {"version", item.version}
-            });
-        }
-
-        return sendResponse(200, "OK", response);
-    }
-
-
-    if (request.method == "PUT" &&
-        path.rfind("/items/", 0) == 0) {
-
-        std::string idString = path.substr(7);
-        std::uint64_t id = 0;
-
-        auto idResult = std::from_chars(
-            idString.data(),
-            idString.data() + idString.size(),
-            id
-        );
-
-        if (idString.empty() ||
-            idResult.ec != std::errc{} ||
-            idResult.ptr != idString.data() + idString.size()) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid item ID"}}
-            );
-        }
-
-        try {
-            json body = json::parse(request.body);
-
-            if (!body.is_object() ||
-                !body.contains("name") ||
-                !body.contains("value") ||
-                !body["name"].is_string() ||
-                !isInt64(body["value"])) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid item data"}}
-                );
-            }
-
-            std::optional<std::uint64_t> expectedVersion;
-
-            if (body.contains("version") && body.contains("expectedVersion") &&
-                body["version"] != body["expectedVersion"]) {
-                return sendResponse(400, "Bad Request",
-                    json{{"error", "Conflicting version fields"}});
-            }
-            if (!body.contains("version") && body.contains("expectedVersion")) {
-                body["version"] = body["expectedVersion"];
-            }
-            if (body.contains("version")) {
-                if (!body["version"].is_number_unsigned() &&
-                (!body["version"].is_number_integer() ||
-                body["version"].get<std::int64_t>() < 0)) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid version"}}
-                    );
-                }
-                expectedVersion =
-                body["version"].get<std::uint64_t>();
-            }
-
-            auto result = storage_.replace(
-                id,
-                body["name"].get<std::string>(),
-                body["value"].get<std::int64_t>(),
-                expectedVersion
-            );
 
             if (result.status == StorageStatus::not_found) {
-                return sendResponse(
-                    404, "Not Found",
-                    json{{"error", "Item not found"}}
-                );
+                return error(404, "Not Found", "Item not found");
             }
-
             if (result.status == StorageStatus::version_conflict) {
-                return sendResponse(
-                    409, "Conflict",
-                    json{{"error", "Version conflict"}}
-                );
+                return error(409, "Conflict", "Version conflict");
             }
-
-            return sendResponse(
-                200, "OK",
-                json{
-                    {"id", result.item.id},
-                    {"name", result.item.name},
-                    {"value", result.item.value},
-                    {"version", result.item.version}
-                }
-            );
-
-        } catch (const json::exception&) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid JSON"}}
-            );
-        }
-    }
-
-    if (request.method == "PATCH" &&
-        path.rfind("/items/", 0) == 0) {
-
-        std::string idString = path.substr(7);
-        std::uint64_t id = 0;
-
-        auto idResult = std::from_chars(
-            idString.data(),
-            idString.data() + idString.size(),
-            id
-        );
-
-        if (idString.empty() ||
-            idResult.ec != std::errc{} ||
-            idResult.ptr != idString.data() + idString.size()) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid item ID"}}
-            );
-        }
-
-        try {
-            json body = json::parse(request.body);
-
-            if (!body.is_object() ||
-                body.empty()) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid item data"}}
-                );
-            }
-
-            std::optional<std::string> name;
-            std::optional<std::int64_t> value;
-            std::optional<std::uint64_t> expectedVersion;
-
-            if (body.contains("name")) {
-                if (!body["name"].is_string()) {
-                    return sendResponse(
-                        400, "Bad Request",
-                        json{{"error", "Invalid name"}}
-                    );
-                }
-                name = body["name"].get<std::string>();
-            }
-
-            if (body.contains("value")) {
-                if (!isInt64(body["value"])) {
-                    return sendResponse(
-                        400, "Bad Request",
-                        json{{"error", "Invalid value"}}
-                    );
-                }
-                value = body["value"].get<std::int64_t>();
-            }
-
-            if (body.contains("version") && body.contains("expectedVersion") &&
-                body["version"] != body["expectedVersion"]) {
-                return sendResponse(400, "Bad Request",
-                    json{{"error", "Conflicting version fields"}});
-            }
-            if (!body.contains("version") && body.contains("expectedVersion")) {
-                body["version"] = body["expectedVersion"];
-            }
-            if (body.contains("version")) {
-                if (!body["version"].is_number_unsigned() &&
-                (!body["version"].is_number_integer() ||
-                body["version"].get<std::int64_t>() < 0)) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid version"}}
-                    );
-                }
-                expectedVersion =
-                body["version"].get<std::uint64_t>();
-            }
-
-            if (!name && !value) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "No fields to update"}}
-                );
-            }
-
-            auto result = storage_.patch(
-                id, name, value, expectedVersion
-            );
-
-            if (result.status == StorageStatus::not_found) {
-                return sendResponse(
-                    404, "Not Found",
-                    json{{"error", "Item not found"}}
-                );
-            }
-
-            if (result.status == StorageStatus::version_conflict) {
-                return sendResponse(
-                    409, "Conflict",
-                    json{{"error", "Version conflict"}}
-                );
-            }
-
-            return sendResponse(
-                200, "OK",
-                json{
-                    {"id", result.item.id},
-                    {"name", result.item.name},
-                    {"value", result.item.value},
-                    {"version", result.item.version}
-                }
-            );
-
-        } catch (const json::exception&) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid JSON"}}
-            );
-        }
-    }
-
-    if (request.method == "DELETE" &&
-        path.rfind("/items/", 0) == 0) {
-
-        std::string idString = path.substr(7);
-        std::uint64_t id = 0;
-
-        auto idResult = std::from_chars(
-            idString.data(),
-            idString.data() + idString.size(),
-            id
-        );
-
-        if (idString.empty() ||
-            idResult.ec != std::errc{} ||
-            idResult.ptr != idString.data() + idString.size()) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid item ID"}}
-            );
-        }
-
-        if (!storage_.remove(id)) {
-            return sendResponse(
-                404, "Not Found",
-                json{{"error", "Item not found"}}
-            );
-        }
-
-        return sendResponse(
-            204, "No Content", nullptr
-        );
-    }
-
-    if (request.method == "POST" &&
-        path.rfind("/items/", 0) == 0 &&
-        path.size() >= 18 &&
-        path.compare(path.size() - 10, 10, "/increment") == 0) {
-
-        std::string idString = path.substr(
-            7, path.size() - 17
-        );
-
-        std::uint64_t id = 0;
-
-        auto idResult = std::from_chars(
-            idString.data(),
-            idString.data() + idString.size(),
-            id
-        );
-
-        if (idString.empty() ||
-            idResult.ec != std::errc{} ||
-            idResult.ptr != idString.data() + idString.size()) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid item ID"}}
-            );
-        }
-
-        try {
-            json body = json::parse(request.body);
-
-            if (!body.is_object() ||
-                !body.contains("delta") ||
-                !isInt64(body["delta"])) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Invalid delta"}}
-                );
-            }
-
-            auto result = storage_.increment(
-                id,
-                body["delta"].get<std::int64_t>()
-            );
-
-            if (result.status == StorageStatus::not_found) {
-                return sendResponse(
-                    404, "Not Found",
-                    json{{"error", "Item not found"}}
-                );
-            }
-
             if (result.status == StorageStatus::overflow) {
-                return sendResponse(
-                    400, "Bad Request",
-                    json{{"error", "Value overflow"}}
-                );
+                return error(400, "Bad Request", "Version overflow");
             }
-
-            return sendResponse(
-                200, "OK",
-                json{
-                    {"id", result.item.id},
-                    {"name", result.item.name},
-                    {"value", result.item.value},
-                    {"version", result.item.version}
-                }
-            );
-
-        } catch (const json::exception&) {
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid JSON"}}
-            );
+            return send(200, "OK", itemToJson(result.item));
         }
+        return error(405, "Method Not Allowed", "Method not allowed");
     }
 
-
-
-    if (request.method == "GET" &&
-        path.rfind("/items/", 0) == 0) {
-
-        std::string idString = path.substr(7);
-
-        std::uint64_t id = 0;
-
-        auto result = std::from_chars(
-            idString.data(),
-            idString.data() + idString.size(),
-            id
-        );
-
-        if (idString.empty() ||
-            result.ec != std::errc{} ||
-            result.ptr != idString.data() + idString.size()) {
-
-            return sendResponse(
-                400, "Bad Request",
-                json{{"error", "Invalid item ID"}}
-            );
-        }
-
-        auto item = storage_.get(id);
-
-        if (!item.has_value()) {
-            return sendResponse(
-                404, "Not Found",
-                json{{"error", "Item not found"}}
-            );
-        }
-
-        return sendResponse(
-            200, "OK",
-            json{
-                {"id", item->id},
-                {"name", item->name},
-                {"value", item->value},
-                {"version", item->version}
-            }
-        );
+    if (path == "/items" || path == "/health") {
+        return error(405, "Method Not Allowed", "Method not allowed");
     }
-
-
-    return sendResponse(
-        404, "Not Found",
-        json{{"error", "Route not found"}}
-    );
+    if (path.starts_with("/items/")) {
+        return error(400, "Bad Request", "Invalid item path");
+    }
+    return error(404, "Not Found", "Route not found");
 }
