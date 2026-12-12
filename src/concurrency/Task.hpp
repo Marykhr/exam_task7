@@ -1,45 +1,27 @@
 #pragma once
-
 #include <coroutine>
 #include <exception>
-#include "CoroutineResume.hpp"
+#include <utility>
 
 class Task {
 public:
+    struct promise_type;
+    using Handle = std::coroutine_handle<promise_type>;
+
     struct promise_type {
-        Task get_return_object() noexcept {
-            return Task{
-                std::coroutine_handle<promise_type>
-                    ::from_promise(*this)
-            };
-        }
-
-        std::suspend_always initial_suspend() noexcept {
-            return {};
-        }
-
-        std::suspend_never final_suspend() noexcept {
-            return {};
-        }
-
-        void return_void() noexcept {}
-
-        void unhandled_exception() noexcept {
-            std::terminate();
-        }
+        Task get_return_object() noexcept { return Task(Handle::from_promise(*this)); }
+        std::suspend_always initial_suspend() const noexcept { return {}; }
+        std::suspend_never final_suspend() const noexcept { return {}; }
+        void return_void() const noexcept {}
+        void unhandled_exception() const noexcept {}
     };
 
-    explicit Task(
-        std::coroutine_handle<promise_type> handle
-    ) noexcept : handle_(handle) {}
-
+    explicit Task(Handle handle) noexcept : handle_(handle) {}
     Task(const Task&) = delete;
     Task& operator=(const Task&) = delete;
-
-    ~Task() {
-        resumeCoroutine(handle_);
-    }
-
+    Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}
+    ~Task() { if (handle_) handle_.destroy(); }
+    std::coroutine_handle<> release() noexcept { return std::exchange(handle_, {}); }
 private:
-    std::coroutine_handle<promise_type> handle_;
+    Handle handle_{};
 };
