@@ -1,25 +1,13 @@
 #pragma once
-
-#include <coroutine>
 #include "ThreadPool.hpp"
-#include "CoroutineResume.hpp"
+#include <coroutine>
 
 struct ScheduleOn {
     ThreadPool& pool;
-
-    bool await_ready() const noexcept {
-        return false;
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<> handle) const noexcept {
+        return pool.trySubmit([handle] { handle.resume(); });
     }
-
-    void await_suspend(std::coroutine_handle<> handle) {
-        pool.submit([handle] {
-            resumeCoroutine(handle);
-        });
-    }
-
     void await_resume() const noexcept {}
 };
-
-inline ScheduleOn schedule_on(ThreadPool& pool) {
-    return ScheduleOn{pool};
-}
+inline ScheduleOn schedule_on(ThreadPool& pool) { return {pool}; }
