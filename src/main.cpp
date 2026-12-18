@@ -10,7 +10,6 @@
 #include <charconv>
 #include <csignal>
 #include <cstdint>
-#include <fcntl.h>
 #include <iostream>
 #include <netinet/in.h>
 #include <poll.h>
@@ -19,6 +18,12 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdio>
+#include <mutex>
 
 namespace {
 static_assert(std::atomic<bool>::is_always_lock_free,
