@@ -3,6 +3,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <string>
 
 Item Storage::create(const std::string& name, std::int64_t value) {
     std::lock_guard lock(mutex_);
