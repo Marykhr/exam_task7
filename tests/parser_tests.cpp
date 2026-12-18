@@ -2,6 +2,7 @@
 #include "http/HttpParser.hpp"
 
 #include <gtest/gtest.h>
+#include <string>
 
 TEST(HttpParserTests, ParseGetRequest) {
     const std::string data =
