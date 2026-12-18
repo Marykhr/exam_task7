@@ -1,6 +1,6 @@
+## О проекте
 
-
-Многопоточный HTTP/1.1-сервер на C++20
+Многопоточный HTTP/1.1-сервер на C++20.
 
 **Вариант №7 — корутины + пул потоков.**
 
@@ -30,46 +30,45 @@
 
 Для Ubuntu необходимо установить зависимости:
 
-```
+```bash
 sudo apt update
 sudo apt install -y build-essential cmake nlohmann-json3-dev python3
 ```
 
 Сборка проекта:
 
-```
+```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ```
 
 Запуск сервера:
 
+```bash
+./build/server --port 8080 --threads 8
 ```
-./build/server --port 8081 --threads 8
-```
 
-- `--port` — порт сервера (по умолчанию 8080)
-- `--threads` — количество рабочих потоков
+- `--port` — порт сервера (по умолчанию 8080).
+- `--threads` — количество рабочих потоков.
 
-
-
+## HTTP-маршруты
 
 Реализовано 8 HTTP-маршрутов:
 
 | Метод | Маршрут | Назначение |
-
+|---|---|---|
 | GET | `/health` | Проверка работы сервера |
-| GET | `/items` | Получение всех объектов |
+| GET | `/items` | Получение списка объектов |
 | GET | `/items/{id}` | Получение объекта по ID |
 | POST | `/items` | Создание объекта |
 | PUT | `/items/{id}` | Полное изменение объекта |
 | PATCH | `/items/{id}` | Частичное изменение объекта |
 | DELETE | `/items/{id}` | Удаление объекта |
-| POST | `/items/{id}/increment` | Увеличение значения объекта |
+| POST | `/items/{id}/increment` | Изменение числового значения объекта |
 
 Пример объекта:
 
-```
+```json
 {
   "id": 1,
   "name": "test",
@@ -84,49 +83,49 @@ cmake --build build -j4
 
 Проверка работы сервера:
 
-```
-curl http://127.0.0.1:8081/health
+```bash
+curl http://127.0.0.1:8080/health
 ```
 
 Создание объекта:
 
-```
-curl -X POST http://127.0.0.1:8081/items \
+```bash
+curl -X POST http://127.0.0.1:8080/items \
   -H "Content-Type: application/json" \
   -d '{"name":"test","value":10}'
 ```
 
 Получение объекта:
 
-```
-curl http://127.0.0.1:8081/items/1
+```bash
+curl http://127.0.0.1:8080/items/1
 ```
 
 Получение списка объектов:
 
-```
-curl http://127.0.0.1:8081/items
+```bash
+curl http://127.0.0.1:8080/items
 ```
 
 Удаление объекта:
 
-curl -X DELETE http://127.0.0.1:8081/items/1
-
-
+```bash
+curl -X DELETE http://127.0.0.1:8080/items/1
+```
 
 ## Структура проекта
 
 | Файл | Назначение |
-
-| `main.cpp` | Запуск сервера и обработка соединений |
-| `ThreadPool.hpp` | Управление пулом потоков |
-| `Task.hpp` | Работа с корутинами |
-| `ScheduleOn.hpp` | Передача задач в пул потоков |
-| `IoService.hpp` | Ожидание сетевых событий |
-| `HttpParser.hpp/.cpp` | Разбор HTTP-запросов |
-| `Router.hpp/.cpp` | Обработка API-маршрутов |
-| `Storage.hpp/.cpp` | Хранение объектов |
-| `Item.hpp` | Структура объекта |
+|---|---|
+| `src/main.cpp` | Запуск сервера и обработка клиентских соединений |
+| `src/concurrency/ThreadPool.hpp` | Управление пулом рабочих потоков |
+| `src/concurrency/Task.hpp` | Работа с корутинами |
+| `src/concurrency/ScheduleOn.hpp` | Передача выполнения корутин в пул потоков |
+| `src/concurrency/IoService.hpp` | Ожидание готовности сокетов через epoll |
+| `src/http/HttpParser.hpp/.cpp` | Разбор HTTP-запросов |
+| `src/server/Router.hpp/.cpp` | Обработка API-маршрутов |
+| `src/storage/Storage.hpp/.cpp` | Хранение и изменение объектов |
+| `src/storage/Item.hpp` | Описание структуры объекта |
 
 ## Этапы разработки
 
@@ -157,7 +156,7 @@ curl -X DELETE http://127.0.0.1:8081/items/1
 - [x] Добавлено асинхронное ожидание сетевых событий.
 - [x] Объединены корутины, пул потоков и HTTP-сервер.
 
-Основные файлы текущей реализации: `ThreadPool.hpp`, `Task.hpp`, `ScheduleOn.hpp`, `IoService.hpp`
+Основные файлы текущей реализации: `ThreadPool.hpp`, `Task.hpp`, `ScheduleOn.hpp`, `IoService.hpp`.
 
 ### Неделя 4. API и тесты
 
@@ -179,19 +178,18 @@ curl -X DELETE http://127.0.0.1:8081/items/1
 - [x] Проверена производительность операций чтения и изменения объектов.
 - [x] Получены результаты до оптимизации.
 
-
 ## Тестирование
 
 Запуск тестов:
 
-```
+```bash
 ctest --test-dir build --output-on-failure
 ```
 
 Дополнительные проверки при запущенном сервере:
 
-```
-python3 tests/api_smoke.py 127.0.0.1 8081
-python3 tests/increment_race.py http://127.0.0.1:8081 100 100
-python3 tests/connections_smoke.py 127.0.0.1 8081 500
+```bash
+python3 tests/api_smoke.py 127.0.0.1 8080
+python3 tests/increment_race.py http://127.0.0.1:8080 100 100
+python3 tests/connections_smoke.py 127.0.0.1 8080 500
 ```
